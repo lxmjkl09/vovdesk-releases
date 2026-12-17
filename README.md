@@ -1,21 +1,21 @@
-# vovdesk
+﻿# vovdesk
 
 **高刷低延迟、支持直连与自托管的跨设备远程桌面。**
 
 不绑云端账号、不插广告弹窗、Android 端不申请无障碍与录屏权限。局域网开箱即用，支持 IPv6 与点对点直连优先、自托管零信任加密中继兜底，同时把手机和平板操控电脑的顺手度抠到日常可用。
 
-- **当前版本**：`v0.1.2`（公开体验版，持续迭代中）
+- **当前版本**：`v0.1.3`（公开体验版，持续迭代中）
 - **Windows 安装包**：`6.6 MB`（纯原生单文件安装，支持系统服务 / 单用户双态）
 - **实机基线**：RTX 3060 桌面采编 `144 FPS`（CPU 占用 `< 0.1` 核）｜5GHz 局域网 90Hz 手机稳态 `85~89 FPS`（`RTT 4~13ms`，零丢帧）｜加密中继稳态 `60 FPS`
 
 ---
 
-## 下载体验（v0.1.2）
+## 下载体验（v0.1.3）
 
 | 设备 | 安装包 | 说明 |
 | --- | --- | --- |
-| **Windows 10 / 11（64 位）** | [vovdesk-0.1.2-win64-setup.exe](https://github.com/lxmjkl09/vovdesk-releases/releases/download/v0.1.2/vovdesk-0.1.2-win64-setup.exe) | 双击安装（6.6 MB），可选系统服务模式（支持锁屏/UAC/关机）或免管理员单用户模式 |
-| **Android（64 位）** | [vovdesk-0.1.2-android-arm64-direct.apk](https://github.com/lxmjkl09/vovdesk-releases/releases/download/v0.1.2/vovdesk-0.1.2-android-arm64-direct.apk) | 下载直装，已内置离线语音模型，开箱即用 |
+| **Windows 10 / 11（64 位）** | [vovdesk-0.1.3-win64-setup.exe](https://github.com/lxmjkl09/vovdesk-releases/releases/download/v0.1.3/vovdesk-0.1.3-win64-setup.exe) | 双击安装（6.6 MB），可选系统服务模式（支持锁屏/UAC/关机）或免管理员单用户模式 |
+| **Android（64 位）** | [vovdesk-0.1.3-android-arm64-direct.apk](https://github.com/lxmjkl09/vovdesk-releases/releases/download/v0.1.3/vovdesk-0.1.3-android-arm64-direct.apk) | 下载直装，已内置离线语音模型，开箱即用 |
 
 > 只需手动安装这一次。后续新版本直接在软件内点击「检查更新」自动拉取升级；发布页里的 `latest.json` 与 `latest.json.sig` 供软件后台校验更新使用，无需手动下载。
 >
@@ -50,8 +50,8 @@
 
 ## 三步上手
 
-1. 电脑运行 `vovdesk-0.1.2-win64-setup.exe`，按向导选择「系统服务模式（推荐，支持锁屏与远程开关机）」或「单用户模式」。
-2. 手机安装 `vovdesk-0.1.2-android-arm64-direct.apk`，打开后扫描电脑端二维码完成配对。
+1. 电脑运行 `vovdesk-0.1.3-win64-setup.exe`，按向导选择「系统服务模式（推荐，支持锁屏与远程开关机）」或「单用户模式」。
+2. 手机安装 `vovdesk-0.1.3-android-arm64-direct.apk`，打开后扫描电脑端二维码完成配对。
 3. 局域网直接点击连接；跨网使用可在手机端为该电脑设置直连地址，或在电脑端「高级网络」填入自建节点后重新扫码同步。
 
 ---
@@ -70,3 +70,4 @@
 - `vovdesk` 为闭源软件，本仓库仅用于发布正式安装包、更新说明与公开合规文档，不包含源代码。
 - 端到端加密数据边界：不收集屏幕画面、剪贴板或文件内容，离线语音全程在本地完成识别。
 - 完整文档：[用户许可协议](legal/EULA.md) · [隐私政策](legal/PRIVACY_POLICY.md) · [第三方组件声明](legal/THIRD_PARTY_NOTICES.md) · [公平使用条款](legal/FAIR_USE_TERMS.md)
+
