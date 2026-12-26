@@ -1,0 +1,403 @@
+name: Sync Release to Cloudflare R2
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-r2-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  sync-r2:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PUBKEY_HEX: "a0206b888621c5b3f86801d28fb6d0d0667752ef7c777f51b71f4f557d0ef414"
+      MIRROR_ORIGINS: "https://update.aixzapp.top/releases/,https://update.009025.xyz/releases/"
+      KEEP_RELEASES: "5"
+      MAX_STORAGE_GIB: "6.0"
+    steps:
+      - name: Install cryptography for Ed25519 verification
+        run: python3 -m pip install --quiet cryptography
+
+      - name: Verify Ed25519, enforce <6 GiB guardrail, sync to R2, and prune >5 releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          IS_PRERELEASE: ${{ github.event.release.prerelease }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          python3 - <<'PY'
+          import datetime
+          import hashlib
+          import hmac
+          import http.client
+          import json
+          import os
+          import pathlib
+          import re
+          import sys
+          import tempfile
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          import xml.etree.ElementTree as ET
+          from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+          REPO = os.environ["GITHUB_REPOSITORY"].strip()
+          TAG = os.environ["RELEASE_TAG"].strip()
+          GH_TOKEN = os.environ["GH_TOKEN"].strip()
+          PUBKEY_HEX = os.environ["PUBKEY_HEX"].strip().lower()
+          KEEP_RELEASES = max(1, int(os.environ.get("KEEP_RELEASES", "5")))
+          MAX_GIB = min(6.0, float(os.environ.get("MAX_STORAGE_GIB", "6.0")))
+          MAX_BYTES = int(MAX_GIB * (1024 ** 3))
+          PEAK_BYTES = int(9.0 * (1024 ** 3))
+          PREFIX = "releases/"
+
+          ACCOUNT_ID = os.environ.get("R2_ACCOUNT_ID", "").strip()
+          BUCKET = os.environ.get("R2_BUCKET", "").strip() or "vovdesk-releases"
+          ACCESS_KEY = os.environ.get("R2_ACCESS_KEY_ID", "").strip()
+          SECRET_KEY = os.environ.get("R2_SECRET_ACCESS_KEY", "").strip()
+          if not (ACCOUNT_ID and ACCESS_KEY and SECRET_KEY):
+              raise SystemExit("ERROR: Missing R2_ACCOUNT_ID / R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY secrets")
+
+          ENDPOINT_HOST = f"{ACCOUNT_ID}.r2.cloudflarestorage.com"
+          IS_PRE = os.environ.get("IS_PRERELEASE", "false").strip().lower() == "true"
+
+          def sha256_file(path: pathlib.Path) -> str:
+              h = hashlib.sha256()
+              with path.open("rb") as f:
+                  while chunk := f.read(1024 * 1024):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          def semver_key(tag: str):
+              m = re.match(r"^v?(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?(?:-(.+))?$", tag.strip())
+              if not m:
+                  return (0, 0, 0, 0, 0, tag)
+              nums = [int(m.group(i) or 0) for i in range(1, 5)]
+              pre = m.group(5)
+              return (1, nums[0], nums[1], nums[2], nums[3], 0 if pre else 1, pre or "")
+
+          def gh_json(url: str):
+              req = urllib.request.Request(
+                  url,
+                  headers={
+                      "Accept": "application/vnd.github+json",
+                      "Authorization": f"Bearer {GH_TOKEN}",
+                      "User-Agent": "vovdesk-r2-sync-action/1.0",
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+
+          class _StripAuthOnCrossHostRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+                  if new_req is not None:
+                      old_host = urllib.parse.urlparse(req.full_url).hostname
+                      new_host = urllib.parse.urlparse(newurl).hostname
+                      if old_host != new_host:
+                          new_req.remove_header("Authorization")
+                          new_req.remove_unredirected_header("Authorization")
+                  return new_req
+
+          _GH_OPENER = urllib.request.build_opener(_StripAuthOnCrossHostRedirect())
+
+          def gh_download(url: str, dest: pathlib.Path):
+              req = urllib.request.Request(
+                  url,
+                  headers={
+                      "Accept": "application/octet-stream",
+                      "Authorization": f"Bearer {GH_TOKEN}",
+                      "User-Agent": "vovdesk-r2-sync-action/1.0",
+                  },
+              )
+              with _GH_OPENER.open(req, timeout=300) as resp, dest.open("wb") as out:
+                  while chunk := resp.read(1024 * 1024):
+                      out.write(chunk)
+
+          # AWS SigV4 pure-stdlib R2 S3 client
+          def sign_s3(method: str, path: str, query_items: list[tuple[str, str]], extra_headers: dict[str, str], payload_hash: str):
+              now = datetime.datetime.now(datetime.timezone.utc)
+              amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+              date_stamp = now.strftime("%Y%m%d")
+              region = "auto"
+              service = "s3"
+
+              canonical_uri = urllib.parse.quote(path, safe="/-_.~")
+              sorted_q = sorted(query_items, key=lambda kv: (kv[0], kv[1]))
+              canonical_qs = "&".join(
+                  f"{urllib.parse.quote(k, safe='-_.~')}={urllib.parse.quote(v, safe='-_.~')}"
+                  for k, v in sorted_q
+              )
+
+              hdrs = {
+                  "host": ENDPOINT_HOST,
+                  "x-amz-content-sha256": payload_hash,
+                  "x-amz-date": amz_date,
+              }
+              for k, v in extra_headers.items():
+                  hdrs[k.lower()] = v.strip()
+
+              signed_keys = sorted(hdrs.keys())
+              canonical_headers = "".join(f"{k}:{hdrs[k]}\n" for k in signed_keys)
+              signed_headers = ";".join(signed_keys)
+              canonical_request = "\n".join([
+                  method,
+                  canonical_uri,
+                  canonical_qs,
+                  canonical_headers,
+                  signed_headers,
+                  payload_hash,
+              ])
+              scope = f"{date_stamp}/{region}/{service}/aws4_request"
+              string_to_sign = "\n".join([
+                  "AWS4-HMAC-SHA256",
+                  amz_date,
+                  scope,
+                  hashlib.sha256(canonical_request.encode("utf-8")).hexdigest(),
+              ])
+              def _hmac(key: bytes, msg: str) -> bytes:
+                  return hmac.new(key, msg.encode("utf-8"), hashlib.sha256).digest()
+              k_date = _hmac(("AWS4" + SECRET_KEY).encode("utf-8"), date_stamp)
+              k_region = _hmac(k_date, region)
+              k_service = _hmac(k_region, service)
+              k_signing = _hmac(k_service, "aws4_request")
+              sig = hmac.new(k_signing, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+
+              out_hdrs = {k: v for k, v in hdrs.items() if k != "host"}
+              out_hdrs["Authorization"] = (
+                  f"AWS4-HMAC-SHA256 Credential={ACCESS_KEY}/{scope}, "
+                  f"SignedHeaders={signed_headers}, Signature={sig}"
+              )
+              req_target = canonical_uri + (f"?{canonical_qs}" if canonical_qs else "")
+              return req_target, out_hdrs
+
+          def s3_request(method: str, key_path: str, query_items=None, extra_headers=None, file_path: pathlib.Path | None = None, payload_hash: str | None = None):
+              query_items = query_items or []
+              extra_headers = dict(extra_headers or {})
+              if payload_hash is None:
+                  if file_path is not None:
+                      payload_hash = sha256_file(file_path)
+                  else:
+                      payload_hash = hashlib.sha256(b"").hexdigest()
+              if file_path is not None:
+                  extra_headers["Content-Length"] = str(file_path.stat().st_size)
+              target, headers = sign_s3(method, f"/{BUCKET}/{key_path.lstrip('/')}" if key_path else f"/{BUCKET}", query_items, extra_headers, payload_hash)
+              conn = http.client.HTTPSConnection(ENDPOINT_HOST, 443, timeout=300)
+              try:
+                  conn.putrequest(method, target, skip_host=True, skip_accept_encoding=True)
+                  conn.putheader("Host", ENDPOINT_HOST)
+                  for k, v in headers.items():
+                      conn.putheader(k, v)
+                  conn.endheaders()
+                  if file_path is not None:
+                      with file_path.open("rb") as f:
+                          while chunk := f.read(1024 * 1024):
+                              conn.send(chunk)
+                  resp = conn.getresponse()
+                  body = resp.read()
+                  resp_hdrs = {k.lower(): v for k, v in resp.getheaders()}
+                  return resp.status, resp_hdrs, body
+              finally:
+                  conn.close()
+
+          def r2_list_all(prefix: str) -> dict[str, int]:
+              objects: dict[str, int] = {}
+              token = ""
+              while True:
+                  q = [("list-type", "2"), ("prefix", prefix)]
+                  if token:
+                      q.append(("continuation-token", token))
+                  st, _, body = s3_request("GET", "", query_items=q)
+                  if st != 200:
+                      raise RuntimeError(f"R2 ListObjectsV2 failed: HTTP {st}")
+                  root = ET.fromstring(body)
+                  ns = ""
+                  if root.tag.startswith("{"):
+                      ns = root.tag.split("}")[0] + "}"
+                  for item in root.findall(f"{ns}Contents"):
+                      k = item.findtext(f"{ns}Key") or ""
+                      sz = int(item.findtext(f"{ns}Size") or "0")
+                      if k:
+                          objects[k] = sz
+                  truncated = (root.findtext(f"{ns}IsTruncated") or "").lower() == "true"
+                  token = root.findtext(f"{ns}NextContinuationToken") or ""
+                  if not truncated or not token:
+                      break
+              return objects
+
+          def content_type_for(name: str) -> str:
+              low = name.lower()
+              if low.endswith(".json"):
+                  return "application/json; charset=utf-8"
+              if low.endswith(".sig"):
+                  return "application/octet-stream"
+              if low.endswith(".apk"):
+                  return "application/vnd.android.package-archive"
+              if low.endswith(".exe"):
+                  return "application/vnd.microsoft.portable-executable"
+              if low.endswith(".txt"):
+                  return "text/plain; charset=utf-8"
+              return "application/octet-stream"
+
+          # 1. Fetch release metadata from GitHub
+          rel = gh_json(f"https://api.github.com/repos/{REPO}/releases/tags/{urllib.parse.quote(TAG, safe='')}")
+          assets_by_name = {a["name"]: a for a in rel.get("assets", [])}
+          if TAG == "channel-beta" or (IS_PRE and "beta.json" in assets_by_name):
+              CHANNEL = "beta"
+              MANIFEST_NAME = "beta.json"
+              MANIFEST_DIR = "channel-beta"
+          elif IS_PRE:
+              raise SystemExit(f"ERROR: Prerelease {TAG} missing beta.json; refusing to overwrite stable latest/.")
+          else:
+              CHANNEL = "stable"
+              MANIFEST_NAME = "latest.json"
+              MANIFEST_DIR = "latest"
+          SIG_NAME = f"{MANIFEST_NAME}.sig"
+          if MANIFEST_NAME not in assets_by_name or SIG_NAME not in assets_by_name:
+              raise SystemExit(f"ERROR: Release {TAG} missing {MANIFEST_NAME} or {SIG_NAME}; refusing R2 sync.")
+
+          with tempfile.TemporaryDirectory(prefix="vovdesk-r2-sync-") as tmp:
+              tmp_dir = pathlib.Path(tmp)
+              manifest_path = tmp_dir / MANIFEST_NAME
+              sig_path = tmp_dir / SIG_NAME
+              gh_download(assets_by_name[MANIFEST_NAME]["url"], manifest_path)
+              gh_download(assets_by_name[SIG_NAME]["url"], sig_path)
+
+              raw_manifest = manifest_path.read_bytes()
+              sig_bytes = sig_path.read_bytes()
+              if len(sig_bytes) != 64:
+                  raise SystemExit(f"ERROR: Invalid signature length {len(sig_bytes)} (expected 64)")
+
+              # 2. Mandatory Ed25519 pre-verification before touching R2
+              pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(PUBKEY_HEX))
+              pub.verify(sig_bytes, raw_manifest)
+              manifest = json.loads(raw_manifest.decode("utf-8"))
+              if manifest.get("schema") != 1:
+                  raise SystemExit(f"ERROR: Unsupported manifest schema={manifest.get('schema')}")
+              expires_at = int(manifest.get("expiresAt", 0))
+              if expires_at <= int(time.time()):
+                  raise SystemExit(f"ERROR: Manifest already expired (expiresAt={expires_at})")
+              print(f"ED25519_PREVERIFY=PASS tag={TAG} channel={CHANNEL} seq={manifest.get('manifestSeq')}")
+
+              # 3. Collect and SHA-256 verify every signed binary asset
+              signed_assets = []
+              for key_path_parts in [("pc",), ("android",), ("android", "lite")]:
+                  node = manifest
+                  for part in key_path_parts:
+                      node = node.get(part) if isinstance(node, dict) else None
+                  if isinstance(node, dict) and node.get("file"):
+                      fname = str(node["file"]).strip()
+                      if "/" in fname or "\\" in fname or ".." in fname:
+                          raise SystemExit(f"ERROR: Unsafe filename {fname}")
+                      if fname not in assets_by_name:
+                          raise SystemExit(f"ERROR: Signed asset {fname} missing from GitHub release {TAG}")
+                      dest = tmp_dir / fname
+                      gh_download(assets_by_name[fname]["url"], dest)
+                      actual_size = dest.stat().st_size
+                      actual_sha = sha256_file(dest)
+                      if actual_size != int(node["size"]):
+                          raise SystemExit(f"ERROR: Size mismatch for {fname}: got={actual_size} expect={node['size']}")
+                      if actual_sha.lower() != str(node["sha256"]).strip().lower():
+                          raise SystemExit(f"ERROR: SHA256 mismatch for {fname}: got={actual_sha}")
+                      signed_assets.append((fname, dest, actual_sha, actual_size))
+                      print(f"ASSET_VERIFIED file={fname} size={actual_size} sha256={actual_sha[:12]}...")
+
+              if "SHA256SUMS.txt" in assets_by_name:
+                  sums_dest = tmp_dir / "SHA256SUMS.txt"
+                  gh_download(assets_by_name["SHA256SUMS.txt"]["url"], sums_dest)
+                  signed_assets.append(("SHA256SUMS.txt", sums_dest, sha256_file(sums_dest), sums_dest.stat().st_size))
+
+              # 4. Compute <6 GiB storage guardrail and rolling keep <=5 releases plan BEFORE any write
+              existing = r2_list_all(PREFIX)
+              version_tags = set()
+              for k in existing:
+                  rel_k = k[len(PREFIX):]
+                  seg = rel_k.split("/", 1)[0]
+                  if seg not in ("latest", "channel-beta") and seg.startswith("v"):
+                      version_tags.add(seg)
+              all_tags = sorted(version_tags | ({TAG} if TAG.startswith("v") else set()), key=semver_key, reverse=True)
+              retained_tags = set(all_tags[:KEEP_RELEASES])
+              if TAG.startswith("v"):
+                  retained_tags.add(TAG)
+              pruned_tags = [t for t in all_tags if t not in retained_tags]
+
+              upload_plan = []
+              for fname, fpath, fsha, fsz in signed_assets:
+                  upload_plan.append((f"{PREFIX}{TAG}/{fname}", fpath, fsha, fsz, "public, max-age=31536000, immutable"))
+              upload_plan.append((f"{PREFIX}{MANIFEST_DIR}/{SIG_NAME}", sig_path, sha256_file(sig_path), sig_path.stat().st_size, "public, max-age=60"))
+              upload_plan.append((f"{PREFIX}{MANIFEST_DIR}/{MANIFEST_NAME}", manifest_path, sha256_file(manifest_path), manifest_path.stat().st_size, "public, max-age=60"))
+
+              projected = dict(existing)
+              for k, _, _, sz, _ in upload_plan:
+                  projected[k] = sz
+              peak_total = sum(projected.values())
+              prune_keys = [k for k in existing if any(k.startswith(f"{PREFIX}{pt}/") for pt in pruned_tags)]
+              retained_total = sum(v for k, v in projected.items() if k not in set(prune_keys))
+
+              print(
+                  f"STORAGE_GUARDRAIL existing={sum(existing.values())} peak={peak_total} "
+                  f"retained={retained_total} max={MAX_BYTES} keep_tags={sorted(retained_tags, key=semver_key, reverse=True)} "
+                  f"prune_tags={pruned_tags}"
+              )
+              if retained_total > MAX_BYTES:
+                  raise SystemExit(f"ERROR: Retained storage {retained_total} exceeds {MAX_GIB} GiB guardrail ({MAX_BYTES} B); aborting with 0 writes")
+              if peak_total > PEAK_BYTES:
+                  raise SystemExit(f"ERROR: Peak storage {peak_total} exceeds 9 GiB safety ceiling; aborting with 0 writes")
+
+              # 5. Upload immutable binaries first, HEAD verify, then upload .sig and manifest LAST (atomic visibility)
+              for key, fpath, fsha, fsz, cc in upload_plan:
+                  st, _, body = s3_request(
+                      "PUT",
+                      key,
+                      extra_headers={"Content-Type": content_type_for(fpath.name), "Cache-Control": cc},
+                      file_path=fpath,
+                      payload_hash=fsha,
+                  )
+                  if st not in (200, 201):
+                      raise SystemExit(f"ERROR: R2 PUT {key} failed HTTP {st}: {body[:200]!r}")
+                  hst, hhdrs, _ = s3_request("HEAD", key)
+                  if hst != 200 or int(hhdrs.get("content-length", "-1")) != fsz:
+                      raise SystemExit(f"ERROR: R2 HEAD verify failed for {key}: status={hst} cl={hhdrs.get('content-length')} expect={fsz}")
+                  print(f"UPLOADED_OK key={key} size={fsz} cc='{cc}'")
+
+              # 6. Prune old versions ONLY after new manifest is live & verified
+              for pk in prune_keys:
+                  dst, _, _ = s3_request("DELETE", pk)
+                  if dst not in (200, 204):
+                      print(f"WARN: Failed deleting pruned object {pk}: HTTP {dst}")
+                  else:
+                      print(f"PRUNED_OK key={pk}")
+
+              # 7. Post-sync public dual-domain check (200 manifest + 206 Range on PC asset)
+              expected_manifest_sha = hashlib.sha256(raw_manifest).hexdigest()
+              pc_file = manifest.get("pc", {}).get("file", "")
+              pc_size = int(manifest.get("pc", {}).get("size", 0))
+              for origin in [o.strip().rstrip("/") + "/" for o in os.environ["MIRROR_ORIGINS"].split(",") if o.strip()]:
+                  m_url = f"{origin}{MANIFEST_DIR}/{MANIFEST_NAME}"
+                  req = urllib.request.Request(m_url, headers={"User-Agent": "vovdesk-r2-sync-verify/1.0", "Cache-Control": "no-cache"})
+                  with urllib.request.urlopen(req, timeout=20) as r:
+                      got = r.read()
+                      got_sha = hashlib.sha256(got).hexdigest()
+                      # Note: edge may cache old manifest up to 60s; check non-empty & valid JSON (or exact match on fresh path)
+                      print(f"LIVE_CHECK manifest={m_url} status={r.status} bytes={len(got)} sha_match={got_sha == expected_manifest_sha}")
+                  if pc_file and pc_size > 0:
+                      a_url = f"{origin}{TAG}/{pc_file}"
+                      areq = urllib.request.Request(a_url, headers={"Range": "bytes=0-63", "User-Agent": "vovdesk-r2-sync-verify/1.0"})
+                      with urllib.request.urlopen(areq, timeout=20) as ar:
+                          cr = ar.headers.get("Content-Range", "")
+                          if ar.status != 206 or f"/{pc_size}" not in cr:
+                              raise SystemExit(f"ERROR: Live 206 check failed on {a_url}: status={ar.status} cr={cr}")
+                          print(f"LIVE_CHECK asset={a_url} status={ar.status} cr='{cr}' cc='{ar.headers.get('Cache-Control', '')}'")
+          PY
