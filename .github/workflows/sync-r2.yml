@@ -8,7 +8,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: sync-r2-${{ github.ref }}
+  group: sync-r2-vovdesk-releases
   cancel-in-progress: false
 
 jobs:
@@ -72,6 +72,14 @@ jobs:
 
           ENDPOINT_HOST = f"{ACCOUNT_ID}.r2.cloudflarestorage.com"
           IS_PRE = os.environ.get("IS_PRERELEASE", "false").strip().lower() == "true"
+          HTTP_RETRY_ATTEMPTS = 3
+          RETRY_BASE_DELAY_SEC = 1.0
+
+          def _is_retryable_http_status(code: int) -> bool:
+              return code >= 500 or code == 429
+
+          def _retry_sleep(attempt: int):
+              time.sleep(RETRY_BASE_DELAY_SEC * (2 ** (attempt - 1)))
 
           def sha256_file(path: pathlib.Path) -> str:
               h = hashlib.sha256()
@@ -95,9 +103,23 @@ jobs:
               }
               if GH_TOKEN:
                   hdrs["Authorization"] = f"Bearer {GH_TOKEN}"
-              req = urllib.request.Request(url, headers=hdrs)
-              with urllib.request.urlopen(req, timeout=30) as resp:
-                  return json.loads(resp.read().decode("utf-8"))
+              for attempt in range(1, HTTP_RETRY_ATTEMPTS + 1):
+                  req = urllib.request.Request(url, headers=hdrs)
+                  try:
+                      with urllib.request.urlopen(req, timeout=30) as resp:
+                          return json.loads(resp.read().decode("utf-8"))
+                  except urllib.error.HTTPError as exc:
+                      if _is_retryable_http_status(exc.code) and attempt < HTTP_RETRY_ATTEMPTS:
+                          print(f"WARN: gh_json HTTP {exc.code} attempt {attempt}/{HTTP_RETRY_ATTEMPTS}, retrying...")
+                          _retry_sleep(attempt)
+                          continue
+                      raise
+                  except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
+                      if attempt < HTTP_RETRY_ATTEMPTS:
+                          print(f"WARN: gh_json transient error ({exc}) attempt {attempt}/{HTTP_RETRY_ATTEMPTS}, retrying...")
+                          _retry_sleep(attempt)
+                          continue
+                      raise
 
           class _StripAuthOnCrossHostRedirect(urllib.request.HTTPRedirectHandler):
               def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -118,10 +140,50 @@ jobs:
               }
               if GH_TOKEN:
                   hdrs["Authorization"] = f"Bearer {GH_TOKEN}"
-              req = urllib.request.Request(url, headers=hdrs)
-              with _GH_OPENER.open(req, timeout=300) as resp, dest.open("wb") as out:
-                  while chunk := resp.read(1024 * 1024):
-                      out.write(chunk)
+              for attempt in range(1, HTTP_RETRY_ATTEMPTS + 1):
+                  req = urllib.request.Request(url, headers=hdrs)
+                  try:
+                      with _GH_OPENER.open(req, timeout=300) as resp, dest.open("wb") as out:
+                          while chunk := resp.read(1024 * 1024):
+                              out.write(chunk)
+                      return
+                  except urllib.error.HTTPError as exc:
+                      if dest.exists():
+                          dest.unlink(missing_ok=True)
+                      if _is_retryable_http_status(exc.code) and attempt < HTTP_RETRY_ATTEMPTS:
+                          print(f"WARN: gh_download HTTP {exc.code} for {dest.name} attempt {attempt}/{HTTP_RETRY_ATTEMPTS}, retrying...")
+                          _retry_sleep(attempt)
+                          continue
+                      raise
+                  except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
+                      if dest.exists():
+                          dest.unlink(missing_ok=True)
+                      if attempt < HTTP_RETRY_ATTEMPTS:
+                          print(f"WARN: gh_download transient error ({exc}) for {dest.name} attempt {attempt}/{HTTP_RETRY_ATTEMPTS}, retrying...")
+                          _retry_sleep(attempt)
+                          continue
+                      raise
+
+          def live_http_get(url: str, headers: dict[str, str], timeout: int = 20):
+              for attempt in range(1, HTTP_RETRY_ATTEMPTS + 1):
+                  req = urllib.request.Request(url, headers=headers)
+                  try:
+                      with urllib.request.urlopen(req, timeout=timeout) as resp:
+                          body = resp.read()
+                          resp_hdrs = {k.lower(): v for k, v in resp.headers.items()}
+                          return resp.status, resp_hdrs, body
+                  except urllib.error.HTTPError as exc:
+                      if _is_retryable_http_status(exc.code) and attempt < HTTP_RETRY_ATTEMPTS:
+                          print(f"WARN: live_http_get HTTP {exc.code} for {url} attempt {attempt}/{HTTP_RETRY_ATTEMPTS}, retrying...")
+                          _retry_sleep(attempt)
+                          continue
+                      raise
+                  except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
+                      if attempt < HTTP_RETRY_ATTEMPTS:
+                          print(f"WARN: live_http_get transient error ({exc}) for {url} attempt {attempt}/{HTTP_RETRY_ATTEMPTS}, retrying...")
+                          _retry_sleep(attempt)
+                          continue
+                      raise
 
           # AWS SigV4 pure-stdlib R2 S3 client
           def sign_s3(method: str, path: str, query_items: list[tuple[str, str]], extra_headers: dict[str, str], payload_hash: str):
@@ -190,24 +252,36 @@ jobs:
                       payload_hash = hashlib.sha256(b"").hexdigest()
               if file_path is not None:
                   extra_headers["Content-Length"] = str(file_path.stat().st_size)
-              target, headers = sign_s3(method, f"/{BUCKET}/{key_path.lstrip('/')}" if key_path else f"/{BUCKET}", query_items, extra_headers, payload_hash)
-              conn = http.client.HTTPSConnection(ENDPOINT_HOST, 443, timeout=300)
-              try:
-                  conn.putrequest(method, target, skip_host=True, skip_accept_encoding=True)
-                  conn.putheader("Host", ENDPOINT_HOST)
-                  for k, v in headers.items():
-                      conn.putheader(k, v)
-                  conn.endheaders()
-                  if file_path is not None:
-                      with file_path.open("rb") as f:
-                          while chunk := f.read(1024 * 1024):
-                              conn.send(chunk)
-                  resp = conn.getresponse()
-                  body = resp.read()
-                  resp_hdrs = {k.lower(): v for k, v in resp.getheaders()}
-                  return resp.status, resp_hdrs, body
-              finally:
-                  conn.close()
+              s3_path = f"/{BUCKET}/{key_path.lstrip('/')}" if key_path else f"/{BUCKET}"
+              for attempt in range(1, HTTP_RETRY_ATTEMPTS + 1):
+                  target, headers = sign_s3(method, s3_path, query_items, extra_headers, payload_hash)
+                  conn = http.client.HTTPSConnection(ENDPOINT_HOST, 443, timeout=300)
+                  try:
+                      conn.putrequest(method, target, skip_host=True, skip_accept_encoding=True)
+                      conn.putheader("Host", ENDPOINT_HOST)
+                      for k, v in headers.items():
+                          conn.putheader(k, v)
+                      conn.endheaders()
+                      if file_path is not None:
+                          with file_path.open("rb") as f:
+                              while chunk := f.read(1024 * 1024):
+                                  conn.send(chunk)
+                      resp = conn.getresponse()
+                      body = resp.read()
+                      resp_hdrs = {k.lower(): v for k, v in resp.getheaders()}
+                      if _is_retryable_http_status(resp.status) and attempt < HTTP_RETRY_ATTEMPTS:
+                          print(f"WARN: R2 {method} {key_path or '/'} HTTP {resp.status} attempt {attempt}/{HTTP_RETRY_ATTEMPTS}, retrying...")
+                          _retry_sleep(attempt)
+                          continue
+                      return resp.status, resp_hdrs, body
+                  except (http.client.HTTPException, TimeoutError, OSError) as exc:
+                      if attempt < HTTP_RETRY_ATTEMPTS:
+                          print(f"WARN: R2 {method} {key_path or '/'} transient error ({exc}) attempt {attempt}/{HTTP_RETRY_ATTEMPTS}, retrying...")
+                          _retry_sleep(attempt)
+                          continue
+                      raise
+                  finally:
+                      conn.close()
 
           def r2_list_all(prefix: str) -> dict[str, int]:
               objects: dict[str, int] = {}
@@ -277,16 +351,57 @@ jobs:
               if len(sig_bytes) != 64:
                   raise SystemExit(f"ERROR: Invalid signature length {len(sig_bytes)} (expected 64)")
 
-              # 2. Mandatory Ed25519 pre-verification before touching R2
+              # 2. Mandatory Ed25519 pre-verification, tag/channel match, and R2 anti-rollback check before touching R2
               pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(PUBKEY_HEX))
               pub.verify(sig_bytes, raw_manifest)
               manifest = json.loads(raw_manifest.decode("utf-8"))
               if manifest.get("schema") != 1:
                   raise SystemExit(f"ERROR: Unsupported manifest schema={manifest.get('schema')}")
+              manifest_tag = str(manifest.get("tag", "")).strip()
+              if manifest_tag != TAG:
+                  raise SystemExit(f"ERROR: Manifest tag mismatch: manifest={manifest_tag!r} release={TAG!r}")
+              manifest_channel = str(manifest.get("channel", "")).strip().lower()
+              if manifest_channel != CHANNEL:
+                  raise SystemExit(f"ERROR: Manifest channel mismatch: manifest={manifest_channel!r} expected={CHANNEL!r}")
+              new_seq_raw = manifest.get("manifestSeq")
+              if not isinstance(new_seq_raw, int) or isinstance(new_seq_raw, bool) or new_seq_raw <= 0:
+                  raise SystemExit(f"ERROR: Invalid manifestSeq={new_seq_raw!r} (expected positive integer)")
+              new_seq = int(new_seq_raw)
               expires_at = int(manifest.get("expiresAt", 0))
               if expires_at <= int(time.time()):
                   raise SystemExit(f"ERROR: Manifest already expired (expiresAt={expires_at})")
-              print(f"ED25519_PREVERIFY=PASS tag={TAG} channel={CHANNEL} seq={manifest.get('manifestSeq')}")
+              print(f"ED25519_PREVERIFY=PASS tag={TAG} channel={CHANNEL} seq={new_seq}")
+
+              remote_manifest_key = f"{PREFIX}{MANIFEST_DIR}/{MANIFEST_NAME}"
+              cur_st, _, cur_body = s3_request("GET", remote_manifest_key)
+              if cur_st == 404:
+                  print(f"ANTI_ROLLBACK=FIRST_PUBLISH key={remote_manifest_key} new_seq={new_seq}")
+              elif cur_st == 200:
+                  try:
+                      cur_doc = json.loads(cur_body.decode("utf-8"))
+                  except Exception as exc:
+                      raise SystemExit(f"ERROR: Existing R2 {remote_manifest_key} is invalid JSON (fail-closed): {exc}")
+                  cur_seq_raw = cur_doc.get("manifestSeq") if isinstance(cur_doc, dict) else None
+                  if not isinstance(cur_seq_raw, int) or isinstance(cur_seq_raw, bool) or cur_seq_raw <= 0:
+                      raise SystemExit(f"ERROR: Existing R2 {remote_manifest_key} missing valid manifestSeq (fail-closed)")
+                  cur_seq = int(cur_seq_raw)
+                  cur_tag = str(cur_doc.get("tag", "")).strip()
+                  if new_seq < cur_seq:
+                      raise SystemExit(
+                          f"ERROR: Anti-rollback blocked: new manifestSeq={new_seq} (tag={TAG}) < "
+                          f"existing R2 {remote_manifest_key} manifestSeq={cur_seq} (tag={cur_tag}); aborting with 0 writes"
+                      )
+                  if new_seq == cur_seq and cur_tag and cur_tag != TAG:
+                      raise SystemExit(
+                          f"ERROR: Anti-rollback blocked: duplicate manifestSeq={new_seq} for different tag "
+                          f"{TAG!r} != existing R2 tag {cur_tag!r}; aborting with 0 writes"
+                      )
+                  mode = "IDEMPOTENT_RESYNC" if new_seq == cur_seq else "ADVANCE"
+                  print(f"ANTI_ROLLBACK={mode} key={remote_manifest_key} existing_seq={cur_seq} new_seq={new_seq} tag={TAG}")
+              else:
+                  raise SystemExit(
+                      f"ERROR: Anti-rollback check failed fetching R2 {remote_manifest_key}: HTTP {cur_st}; aborting with 0 writes"
+                  )
 
               # 3. Collect and SHA-256 verify every signed binary asset
               signed_assets = []
@@ -377,24 +492,29 @@ jobs:
                   else:
                       print(f"PRUNED_OK key={pk}")
 
-              # 7. Post-sync public dual-domain check (200 manifest + 206 Range on PC asset)
+              # 7. Post-sync public dual-domain check (200 manifest + 206 Range on PC asset, with 3x retry)
               expected_manifest_sha = hashlib.sha256(raw_manifest).hexdigest()
               pc_file = manifest.get("pc", {}).get("file", "")
               pc_size = int(manifest.get("pc", {}).get("size", 0))
               for origin in [o.strip().rstrip("/") + "/" for o in os.environ["MIRROR_ORIGINS"].split(",") if o.strip()]:
                   m_url = f"{origin}{MANIFEST_DIR}/{MANIFEST_NAME}"
-                  req = urllib.request.Request(m_url, headers={"User-Agent": "vovdesk-r2-sync-verify/1.0", "Cache-Control": "no-cache"})
-                  with urllib.request.urlopen(req, timeout=20) as r:
-                      got = r.read()
-                      got_sha = hashlib.sha256(got).hexdigest()
-                      # Note: edge may cache old manifest up to 60s; check non-empty & valid JSON (or exact match on fresh path)
-                      print(f"LIVE_CHECK manifest={m_url} status={r.status} bytes={len(got)} sha_match={got_sha == expected_manifest_sha}")
+                  m_status, _, got = live_http_get(
+                      m_url,
+                      {"User-Agent": "vovdesk-r2-sync-verify/1.0", "Cache-Control": "no-cache"},
+                      timeout=20,
+                  )
+                  got_sha = hashlib.sha256(got).hexdigest()
+                  # Note: edge may cache old manifest up to 60s; check non-empty & valid JSON (or exact match on fresh path)
+                  print(f"LIVE_CHECK manifest={m_url} status={m_status} bytes={len(got)} sha_match={got_sha == expected_manifest_sha}")
                   if pc_file and pc_size > 0:
                       a_url = f"{origin}{TAG}/{pc_file}"
-                      areq = urllib.request.Request(a_url, headers={"Range": "bytes=0-63", "User-Agent": "vovdesk-r2-sync-verify/1.0"})
-                      with urllib.request.urlopen(areq, timeout=20) as ar:
-                          cr = ar.headers.get("Content-Range", "")
-                          if ar.status != 206 or f"/{pc_size}" not in cr:
-                              raise SystemExit(f"ERROR: Live 206 check failed on {a_url}: status={ar.status} cr={cr}")
-                          print(f"LIVE_CHECK asset={a_url} status={ar.status} cr='{cr}' cc='{ar.headers.get('Cache-Control', '')}'")
+                      a_status, a_hdrs, _ = live_http_get(
+                          a_url,
+                          {"Range": "bytes=0-63", "User-Agent": "vovdesk-r2-sync-verify/1.0"},
+                          timeout=20,
+                      )
+                      cr = a_hdrs.get("content-range", "")
+                      if a_status != 206 or f"/{pc_size}" not in cr:
+                          raise SystemExit(f"ERROR: Live 206 check failed on {a_url}: status={a_status} cr={cr}")
+                      print(f"LIVE_CHECK asset={a_url} status={a_status} cr='{cr}' cc='{a_hdrs.get('cache-control', '')}'")
           PY
