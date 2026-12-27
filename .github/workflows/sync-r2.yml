@@ -16,7 +16,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      PUBKEY_HEX: "a0206b888621c5b3f86801d28fb6d0d0667752ef7c777f51b71f4f557d0ef414"
+      PUBKEY_HEX: "a0206b88af11474aa86d6e7c23d8ef48402f2d5b414256867a83d14ed9fe736e"
       MIRROR_ORIGINS: "https://update.aixzapp.top/releases/,https://update.009025.xyz/releases/"
       KEEP_RELEASES: "5"
       MAX_STORAGE_GIB: "6.0"
